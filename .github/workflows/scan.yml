@@ -4,7 +4,12 @@
 # each pack at its tag and fails on what `brainrc validate --pack` reports (the pack's own tests and
 # validator don't run), invisible Unicode, encoded commands, undeclared network endpoints and
 # oversized files. brainrc comes from the tag BRAINRC_REF pins: move it to check against a newer core.
-# Nothing here calls a model.
+#
+# A scan of main also builds the pages (#321, scripts/pages.py): a page per pack with its eval delta
+# (not measured), permissions, always-loaded tokens and links, and the badges. A pack that fails the
+# scan gets a page that says so, so the site never shows an old pass. They publish to GitHub Pages
+# only once Pages is set to deploy from GitHub Actions and the repository variable PUBLISH_PAGES is
+# `true`; until then the run builds them and stops. Nothing here calls a model.
 name: scan
 on:
   pull_request:
@@ -44,6 +49,8 @@ jobs:
   scan:
     if: github.event_name != 'pull_request'  # scan-pr.yml scans a pull request's entries
     runs-on: ubuntu-latest
+    outputs:
+      site: ${{ steps.upload.outcome == 'success' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -61,3 +68,30 @@ jobs:
           python-version: "3.11"
       - name: Scan packs.json
         run: python3 -I scripts/scan.py --all --brainrc .brainrc --report "$RUNNER_TEMP/report.json"
+      - name: Build the pages
+        id: build
+        if: ${{ !cancelled() }}  # a pack that fails the scan gets a page that says so
+        run: |
+          [ -f "$RUNNER_TEMP/report.json" ] || { echo "No report: the scan stopped before any pack"; exit 1; }
+          python3 -I scripts/pages.py --report "$RUNNER_TEMP/report.json" --out "$RUNNER_TEMP/site"
+      - id: upload
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && github.ref == 'refs/heads/main' && vars.PUBLISH_PAGES == 'true' }}
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/site
+
+  pages:
+    needs: scan
+    # Also after a scan that failed a pack: its page says it failed, rather than an old pass staying up.
+    if: ${{ !cancelled() && needs.scan.outputs.site == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
