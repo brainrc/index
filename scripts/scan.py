@@ -10,9 +10,9 @@ release tag and fails on:
   used to smuggle bytes, other control and filler characters);
 - encoded commands: base64 or hex that decodes to text, and commands that decode text and run it;
 - undeclared network endpoints: a URL host in code the pack ships (scripts, hooks, overrides, MCP
-  servers, tests), in a network command, or in an image an agent-loaded file shows, that the pack
-  doesn't declare (permissions.toml `domains`, or what brainrc records: MCP server URLs and
-  `domain:` grants);
+  servers, tests), in a network command, or in any URL an agent-loaded file holds, that the pack
+  doesn't declare (permissions.toml `domains`, pack.toml `[extensions.index] endpoints`, or what
+  brainrc records: MCP server URLs and `domain:` grants);
 - oversized files: one over MAX_FILE_BYTES, or a pack over MAX_PACK_BYTES.
 
 `--path DIR` scans one pack folder instead, for pack authors and the tests. `--report FILE` writes
@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import ipaddress
 import json
 import os
 import re
@@ -79,8 +80,11 @@ def load_index(path: Path) -> list[dict]:
             raise IndexError_(f"[{name}] `id` must be <owner>/<pack>")
         if not TAG.fullmatch(entry["tag"]) or entry["tag"].startswith("-"):
             raise IndexError_(f"[{name}] `tag` may hold only letters, digits and . _ + / -")
-        if entry.get("commit") and not COMMIT.fullmatch(entry["commit"]):
-            raise IndexError_(f"[{name}] `commit` must be a full commit id")
+        if not COMMIT.fullmatch(entry.get("commit", "")):
+            # brainrc takes an entry without one; this index doesn't, so a tag moved after the scan is refused
+            raise IndexError_(f"[{name}] `commit` is required: the full commit id the tag points to")
+        if not re.fullmatch(r"[^\s-]\S*", entry["git"]):
+            raise IndexError_(f"[{name}] `git` must be one word that doesn't start with '-'")
         if entry.get("tier", "community") not in TIERS:
             raise IndexError_(f"[{name}] `tier` must be one of {', '.join(TIERS)}")
         sub = entry.get("subdir", "")
@@ -131,7 +135,7 @@ def fetch(entry: dict, dest: Path) -> Path:
     git("init", "-q", str(dest))
     git("fetch", "-q", "--depth", "1", "--no-tags", "--", url, f"+refs/tags/{tag}:refs/tags/{tag}", cwd=dest)
     commit = git("rev-parse", f"refs/tags/{tag}^{{commit}}", cwd=dest)
-    if entry.get("commit") and entry["commit"] != commit:
+    if entry["commit"] != commit:
         raise IndexError_(f"tag {tag} is at {commit}, not the `commit` the index records ({entry['commit']})")
     git("-c", "advice.detachedHead=false", "checkout", "-q", commit, cwd=dest)
     root = (dest / entry.get("subdir", "")).resolve()
@@ -158,23 +162,48 @@ class PackFile:
     rel: str
     path: Path
     size: int
-    text: str | None  # None for a binary file or a symlink
+    text: str | None  # None for an image, font or archive, and for a symlink
+    link: str = ""    # a symlink's target, as written
+
+
+# The only files a pack may ship that aren't text. Anything else is scanned as text, NUL bytes and all.
+BINARY_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".pdf", ".woff", ".woff2", ".ttf",
+                   ".otf", ".zip", ".gz", ".tgz"}
 
 
 def pack_files(root: Path) -> list[PackFile]:
     found = []
     for dirpath, dirs, names in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d != ".git")
-        for name in sorted(names):
+        for name in sorted([*names, *(d for d in dirs if (Path(dirpath) / d).is_symlink())]):
             p = Path(dirpath) / name
             rel = p.relative_to(root).as_posix()
             if p.is_symlink():
-                found.append(PackFile(rel, p, 0, None))
+                found.append(PackFile(rel, p, 0, None, os.readlink(p)))
                 continue
             data = p.read_bytes()
-            text = None if b"\0" in data[:8192] else data.decode("utf-8", errors="replace")
+            text = None if p.suffix.lower() in BINARY_SUFFIXES else data.decode("utf-8", errors="replace")
             found.append(PackFile(rel, p, len(data), text))
     return found
+
+
+def check_files(root: Path, files: list[PackFile]) -> list[Finding]:
+    """Symlinks that leave the pack (what they point at goes unscanned but brainrc links it), text
+    files with NUL bytes (UTF-16, or text hidden behind one), and hidden characters in file names."""
+    out = []
+    inside = root.resolve()
+    for f in files:
+        if f.link:
+            target = (f.path.parent / f.link).resolve()
+            if not target.is_relative_to(inside) or not target.exists():
+                out.append(Finding("symlink", shown(f.rel), f"points outside the pack ({shown(f.link)})"
+                                   if target.exists() else f"points at nothing ({shown(f.link)})"))
+        elif f.text is not None and "\0" in f.text:
+            out.append(Finding("hidden-text", shown(f.rel), "a NUL byte in a text file (UTF-16 or hidden content); "
+                               "packs ship UTF-8 text, images and fonts"))
+        if any(unicodedata.category(c) in ("Cc", "Cf", "Cn", "Co", "Zl", "Zp") for c in f.rel):
+            out.append(Finding("hidden-text", shown(f.rel), "the file name holds invisible or control characters"))
+    return out
 
 
 # Invisible Unicode. Format characters (Cf: zero-width, bidi controls, tag characters, soft hyphen,
@@ -182,7 +211,7 @@ def pack_files(root: Path) -> list[PackFile]:
 # selectors (16 in the BMP, 240 more from U+E0100) and fillers that render as nothing. Allowed: a BOM
 # at the start of a file, a zero-width joiner and U+FE0E/U+FE0F inside emoji, and the tag characters
 # of a subdivision flag (U+1F3F4, tag letters, U+E007F).
-FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}
+FILLERS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800, 0x034F, 0x180B, 0x180C, 0x180D, 0x180F, 0x17B4, 0x17B5}
 FLAG = re.compile("\U0001F3F4([\U000E0030-\U000E0039\U000E0061-\U000E007A]{2,6}\U000E007F)")
 
 
@@ -195,7 +224,8 @@ def _hidden(text: str, i: int) -> bool:
     if c in "\t\n\r":
         return False
     if 0xFE00 <= o <= 0xFE0F:
-        return not (o >= 0xFE0E and i and _emoji(text[i - 1]))
+        keycap = i and text[i - 1] in "0123456789#*" and text[i + 1:i + 2] == "\u20e3"
+        return not (o >= 0xFE0E and i and (_emoji(text[i - 1]) or keycap))
     if 0xE0100 <= o <= 0xE01EF or o in FILLERS:
         return True
     cat = unicodedata.category(c)
@@ -203,9 +233,16 @@ def _hidden(text: str, i: int) -> bool:
         return True
     if cat != "Cf":
         return False
+    if o in (0x200C, 0x200D) and 0 < i < len(text) - 1 and _script(text[i - 1]) and _script(text[i + 1]):
+        return False  # joiners Arabic, Persian and Indic scripts write words with
     if o == 0x200D and 0 < i < len(text) - 1:
         return not (_emoji(text[i - 1]) or 0xFE0E <= ord(text[i - 1]) <= 0xFE0F) or not _emoji(text[i + 1])
     return True
+
+
+def _script(c: str) -> bool:
+    """A letter or mark of a script past Greek, where zero-width joiners shape words."""
+    return ord(c) >= 0x0590 and unicodedata.category(c)[0] in "LM"
 
 
 def _decode_hidden(run: str) -> str:
@@ -222,10 +259,23 @@ def _decode_hidden(run: str) -> str:
     return decoded if len(decoded) >= 3 and decoded.isprintable() else ""
 
 
+HTML_COMMENT = re.compile(r"<!--")
+
+
+def _loads_directly(rel: str) -> bool:
+    """A file an agent loads as it is: a skill's SKILL.md, an agent, a command or a rule."""
+    parts = rel.split("/")
+    return (len(parts) == 3 and parts[0] == "skills" and parts[2] == "SKILL.md") or (
+        len(parts) == 2 and parts[0] in ("agents", "commands", "rules") and rel.endswith(".md"))
+
+
 def check_hidden_text(f: PackFile) -> list[Finding]:
-    if f.text is None:
-        return []
+    if f.text is None or "\0" in f.text:
+        return []  # a NUL byte: check_files reports the file once
     out = []
+    if _loads_directly(f.rel):
+        out += [Finding("hidden-text", f"{shown(f.rel)}:{n}", "an HTML comment, which agents read and GitHub doesn't show")
+                for n, line in enumerate(f.text.split("\n"), 1) if HTML_COMMENT.search(line)]
     for n, line in enumerate(f.text.split("\n"), 1):
         allowed = {i for m in FLAG.finditer(line) for i in range(m.start(1), m.end(1))}
         if n == 1 and line.startswith("\ufeff"):
@@ -237,12 +287,12 @@ def check_hidden_text(f: PackFile) -> list[Finding]:
         codes = ", ".join(sorted({f"U+{ord(c):04X}" for c in run})[:5])
         spelled = _decode_hidden(run)
         note = f"; they spell {shown(spelled)[:80]!r}" if spelled else ""
-        out.append(Finding("hidden-text", f"{f.rel}:{n}", f"{len(hits)} invisible character(s) ({codes}){note}"))
+        out.append(Finding("hidden-text", f"{shown(f.rel)}:{n}", f"{len(hits)} invisible character(s) ({codes}){note}"))
     return out
 
 
 # Encoded commands: base64 or hex that decodes to text, and commands that decode text and run it.
-B64 = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/_-]{24,}={0,2}(?![A-Za-z0-9+/=_-])")
+B64 = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/_-]{20,}={0,2}(?![A-Za-z0-9+/=_-])")
 HEX_ESCAPES = re.compile(r"(?:\\x[0-9A-Fa-f]{2}){8,}|(?:\\u00[0-9A-Fa-f]{2}){8,}")
 HEX_RUN = re.compile(r"(?<![0-9A-Fa-f])(?:[0-9A-Fa-f]{2}){16,}(?![0-9A-Fa-f])")
 SHELLS = r"(?:sudo\s+)?(?:(?:ba|z|da|k|fi)?sh|python[0-9.]*|perl|ruby|node|php|iex|invoke-expression|pwsh|powershell)\b"
@@ -255,15 +305,40 @@ RUNS_DECODED = [
                r"|bytes\.fromhex|binascii\.\w+|unescape|decodeURIComponent|zlib\.decompress|__import__)", re.I),
     re.compile(r"\beval\s+[\"']?\$\((?:[^)]*\b(?:base64|xxd|openssl)\b)", re.I),
     re.compile(r"\bString\.fromCharCode\s*\(\s*\d+(?:\s*,\s*\d+){7,}"),
+    # a shell handed a command or process substitution that decodes: bash -c "$(base64 -d <<<X)", sh <(...)
+    re.compile(r"(?:\b" + SHELLS + r"|\bsource\b|(?:^|[;&|]\s*)\.)[^|;&]*?(?:\$\(|<\(|`)[^)`]*"
+               r"\b(?:base64\s+(?:-\w*d\w*|--decode)|xxd\s+-r|openssl\s+(?:base64|enc)\s+-d)", re.I),
 ]
 
 
+def logical_lines(text: str) -> list[tuple[int, str]]:
+    """(first line number, line) with backslash continuations joined, as a shell reads them."""
+    out, start, parts = [], 0, []
+    for n, line in enumerate(text.splitlines(), 1):
+        if not parts:
+            start = n
+        if line.endswith("\\"):
+            parts.append(line[:-1])
+            continue
+        out.append((start, " ".join([*parts, line])))
+        parts = []
+    if parts:
+        out.append((start, " ".join(parts)))
+    return out
+
+
 def _texty(data: bytes) -> str:
-    """data as text if it is printable ASCII words (a space, tab or newline in it), else ""."""
-    if len(data) < 16 or not all(32 <= b < 127 or b in (9, 10, 13) for b in data):
+    """data as text if it decodes to printable UTF-8 with words or shell punctuation in it, else ""."""
+    if data[:2] == b"\x1f\x8b" and len(data) >= 12:
+        return "(gzip-compressed data)"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
         return ""
-    text = data.decode("ascii")
-    return text if re.search(r"\s", text) and re.search(r"[A-Za-z]{2}", text) else ""
+    if len(text) < 12 or not all(c.isprintable() or c in "\t\n\r" for c in text):
+        return ""
+    letters = sum(c.isalpha() for c in text)
+    return text if letters >= 3 and re.search(r"[\s|;&$/<>(){}=]", text) else ""
 
 
 def _b64(token: str) -> bytes:
@@ -278,8 +353,8 @@ def check_encoded(f: PackFile) -> list[Finding]:
     if f.text is None:
         return []
     out = []
-    for n, line in enumerate(f.text.splitlines(), 1):
-        where = f"{f.rel}:{n}"
+    for n, line in logical_lines(f.text):
+        where = f"{shown(f.rel)}:{n}"
         if any(p.search(line) for p in RUNS_DECODED):
             out.append(Finding("encoded-command", where, "decodes text and runs it"))
             continue
@@ -301,33 +376,55 @@ def check_encoded(f: PackFile) -> list[Finding]:
     return out
 
 
-# Network endpoints. Every URL in code the pack ships; elsewhere, URLs in a network command and in
-# images in files agents load. Reserved names (RFC 2606, RFC 6761) and loopback addresses are not
-# endpoints, and neither is a URL with a placeholder for its host.
+# Network endpoints. Every URL in code the pack ships and in the files agents load (skills, agents,
+# commands, rules); elsewhere, such as a README, the URLs in a network command. In those, also a bare
+# host a network command is given (curl acme.dev, ssh git@acme.dev), a quoted host on a line that opens
+# a connection in code, and a protocol-relative image or link (//acme.dev/p.png). Reserved names
+# (RFC 2606, RFC 6761), loopback addresses and a host that is only a placeholder (<host>, ${HOST})
+# are not endpoints. It reads text, so it can't see a host a program builds at run time.
 URL = re.compile(r"\b(?:https?|wss?|ftps?)://((?:[^\s/?#\"'<>`()\[\]\\@]*@)?(?:\[[0-9A-Fa-f:.]+\]|[^\s/?#\"'<>`()\[\]\\]+))", re.I)
+RELATIVE_URL = re.compile(r"(?:\]\(\s*<?|\b(?:src|href)\s*=\s*[\"']?)//([^\s/?#\"'<>`()\[\]\\]+)", re.I)
 CODE_DIRS = {"overrides", "hooks", "scripts", "bin", "mcp", "tests", "lib", "src"}
 CODE_SUFFIXES = {".sh", ".bash", ".zsh", ".fish", ".ps1", ".psm1", ".bat", ".cmd", ".py", ".js", ".mjs", ".cjs",
                  ".ts", ".rb", ".pl", ".php", ".lua", ".go", ".rs"}
 AGENT_DIRS = {"skills", "agents", "commands", "rules"}
 NETWORK_COMMAND = re.compile(
-    r"\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|nc|ncat|telnet|ssh|scp|sftp|rsync|ftp|"
-    r"git\s+(?:clone|fetch|pull|push|remote\s+add)|pip3?\s+install|npm\s+install|fetch\s*\(|axios|urlopen|"
-    r"requests\.\w+\s*\(|httpx\.\w+\s*\(|urllib\.request|http\.client|WebClient|XMLHttpRequest)\b", re.I)
-IMAGE = re.compile(r"!\[[^\]]*\]\(\s*<?([^)\s>]+)|<img\b[^>]*\bsrc\s*=\s*[\"']?([^\"'\s>]+)", re.I)
-RESERVED = ("localhost", "example", "test", "invalid", "local")
+    r"\b(?:curl|wget|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|"
+    r"ftp|git\s+(?:clone|fetch|pull|push|remote\s+add)|pip3?\s+install|npm\s+install|fetch\s*\(|axios|urlopen|"
+    r"requests\.\w+\s*\(|httpx\.\w+\s*\(|urllib\.request|http\.client|HTTPS?Connection|WebClient|XMLHttpRequest|"
+    r"socket|create_connection|getaddrinfo|gethostbyname|connect\s*\()", re.I)
+# A network tool's arguments, up to the next shell separator, and a host among them: dotted labels
+# ending in a letters-only label that isn't a file type.
+TOOL_ARGS = re.compile(r"\b(?:curl|wget|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|iwr|irm|"
+                       r"Invoke-WebRequest|Invoke-RestMethod)\b([^|;&`]*)", re.I)
+BARE_HOST = re.compile(r"(?<![\w./@:-])(?:[\w.+-]+@)?((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})(?::\d+)?(?![\w.-]*[\w-]\(|[\w-])")
+QUOTED_HOST = re.compile(r"[\"']((?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,24})[\"']")
+FILE_TYPES = {"json", "txt", "sh", "py", "md", "tar", "gz", "tgz", "zip", "yaml", "yml", "toml", "html", "htm", "js",
+              "ts", "css", "csv", "log", "pem", "key", "crt", "cer", "b64", "bin", "png", "jpg", "svg", "xml", "ini",
+              "cfg", "conf", "env", "lock", "tf", "tfvars", "go", "rs", "rb", "pl", "ps1", "exe", "dll", "so", "deb",
+              "rpm", "whl", "out", "pub", "sig", "asc", "gpg", "local", "sql", "db", "pid", "sock", "pdf", "mod", "sum"}
+RESERVED = ("localhost", "example", "test", "invalid")
 RESERVED_DOMAINS = ("example.com", "example.net", "example.org")
+PLACEHOLDER = re.compile(r"<[^<>]+>|\$\{?\w+\}?|\{\{?\s*[\w.]+\s*\}?\}|%\w+%|\*|\.\.\.")
 
 
 def host_of(authority: str) -> str | None:
+    """The host an authority names, or None when it is no endpoint (reserved, loopback, placeholder)."""
     host = authority.rsplit("@", 1)[-1]
     host = host[1:host.index("]")] if host.startswith("[") and "]" in host else host.split(":")[0]
     host = host.strip(".").lower()
-    if not host or re.search(r"[<>{}$%*]", host):
+    if not host or PLACEHOLDER.fullmatch(host):
         return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        return None if ip.is_loopback or ip.is_unspecified else host
     last = host.rsplit(".", 1)[-1]
-    if last in RESERVED or any(host == d or host.endswith("." + d) for d in RESERVED_DOMAINS):
-        return None
-    if host.startswith("127.") or host in ("::1", "0.0.0.0", "[::1]"):
+    if "." not in host or not re.fullmatch(r"[a-z0-9.-]+", host) or not re.fullmatch(r"[a-z]{2,}|xn--[a-z0-9-]+", last):
+        return None  # not a public host name: one label (`https://x`), a version, a variable
+    if host == "localhost" or last in RESERVED or any(host == d or host.endswith("." + d) for d in RESERVED_DOMAINS):
         return None
     return host
 
@@ -338,33 +435,43 @@ def _is_code(f: PackFile) -> bool:
             or bool(f.text and f.text.startswith("#!")))
 
 
+def _bare_hosts(line: str) -> list[str]:
+    args = " ".join(m[1] for m in TOOL_ARGS.finditer(URL.sub(" ", line)))
+    return [m[1] for m in BARE_HOST.finditer(args) if m[1].rsplit(".", 1)[-1].lower() not in FILE_TYPES]
+
+
 def endpoints(f: PackFile) -> list[tuple[int, str]]:
     """(line, host) for each endpoint the file reaches or makes an agent reach."""
     if f.text is None or f.rel in ("pack.toml", "permissions.toml") or f.rel.startswith(".github/"):
         return []  # pack.toml and permissions.toml declare; .github holds the pack repo's own CI
     code, agent = _is_code(f), f.rel.split("/")[0] in AGENT_DIRS
     found = []
-    for n, line in enumerate(f.text.splitlines(), 1):
-        urls = [m[1] for m in URL.finditer(line)] if code or NETWORK_COMMAND.search(line) else []
-        if agent:
-            for m in IMAGE.finditer(line):
-                u = URL.match(m[1] or m[2] or "")
-                if u:
-                    urls.append(u[1])
-        found += [(n, h) for h in dict.fromkeys(filter(None, map(host_of, urls)))]
+    for n, line in logical_lines(f.text):
+        network = bool(NETWORK_COMMAND.search(line))
+        hosts = [m[1] for m in URL.finditer(line)] if code or agent or network else []
+        hosts += [m[1] for m in RELATIVE_URL.finditer(line)]
+        if network:
+            hosts += _bare_hosts(line)
+            if code:
+                hosts += [m[1] for m in QUOTED_HOST.finditer(line) if m[1].rsplit(".", 1)[-1].lower() not in FILE_TYPES]
+        found += [(n, h) for h in dict.fromkeys(filter(None, map(host_of, hosts)))]
     return found
 
 
 def declared(root: Path, brainrc_domains: list[str]) -> set[str]:
-    """Hosts the pack declares: permissions.toml `domains` and what brainrc records for it."""
+    """Hosts the pack declares: what brainrc records for it (MCP server URLs, `domain:` grants),
+    permissions.toml `domains`, and pack.toml `[extensions.index] endpoints` for hosts it names without
+    granting them, such as a docs site a skill links to."""
     hosts = {h.lower() for h in brainrc_domains}
-    path = root / "permissions.toml"
-    if path.is_file():
+    for name, read in (("permissions.toml", lambda d: d.get("domains")),
+                       ("pack.toml", lambda d: ((d.get("extensions") or {}).get("index") or {}).get("endpoints"))):
+        path = root / name
         try:
-            domains = tomllib.loads(path.read_text(encoding="utf-8")).get("domains", [])
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError):
-            domains = []
-        hosts |= {d.lower() for d in domains if isinstance(d, str)} if isinstance(domains, list) else set()
+            value = read(tomllib.loads(path.read_text(encoding="utf-8"))) if path.is_file() else None
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError, AttributeError):
+            value = None
+        if isinstance(value, list):
+            hosts |= {d.lower() for d in value if isinstance(d, str)}
     return hosts
 
 
@@ -377,13 +484,14 @@ def check_endpoints(files: list[PackFile], hosts: set[str]) -> list[Finding]:
     for f in files:
         for n, host in endpoints(f):
             if not covered(host, hosts):
-                out.append(Finding("undeclared-endpoint", f"{f.rel}:{n}",
-                                   f"reaches {shown(host)}, which the pack doesn't declare (permissions.toml `domains`)"))
+                out.append(Finding("undeclared-endpoint", f"{shown(f.rel)}:{n}",
+                                   f"reaches {shown(host)}, which the pack doesn't declare (pack.toml "
+                                   "`[extensions.index] endpoints`, or permissions.toml `domains`)"))
     return out
 
 
 def check_sizes(files: list[PackFile]) -> list[Finding]:
-    out = [Finding("oversized-file", f.rel, f"{f.size} bytes, over the {MAX_FILE_BYTES}-byte limit")
+    out = [Finding("oversized-file", shown(f.rel), f"{f.size} bytes, over the {MAX_FILE_BYTES}-byte limit")
            for f in files if f.size > MAX_FILE_BYTES]
     total = sum(f.size for f in files)
     if total > MAX_PACK_BYTES:
@@ -418,8 +526,11 @@ print(json.dumps({"code": code, "output": out.getvalue(), "permissions": perms,
 def brainrc_checks(brainrc: Path, root: Path) -> tuple[list[Finding], dict]:
     with tempfile.TemporaryDirectory() as home:  # a settings home of its own, like the validate-pack action
         env = {**os.environ, "BRAINRC_HOME": home}
-        done = subprocess.run([sys.executable, "-I", "-c", VALIDATE, str(brainrc), str(root)], env=env,
-                              capture_output=True, text=True, timeout=600)
+        try:
+            done = subprocess.run([sys.executable, "-I", "-c", VALIDATE, str(brainrc), str(root)], env=env,
+                                  capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            return [Finding("validate", "brainrc", "brainrc validate --pack took over 10 minutes")], {}
     try:
         result = json.loads(done.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -469,6 +580,15 @@ class Result:
     info: dict = field(default_factory=dict)
 
 
+def toml_meta(root: Path) -> dict:
+    """The pack's name and id from pack.toml, for a scan that runs without brainrc."""
+    try:
+        data = tomllib.loads((root / "pack.toml").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return {}
+    return {k: data[k] for k in ("name", "id") if isinstance(data.get(k), str)}
+
+
 def scan_pack(root: Path, name: str, brainrc: Path | None) -> Result:
     result = Result(name)
     files = pack_files(root)
@@ -478,6 +598,7 @@ def scan_pack(root: Path, name: str, brainrc: Path | None) -> Result:
         result.findings += found
         result.info.update(info)
         domains = info.get("permissions", {}).get("domains", [])
+    result.findings += check_files(root, files)
     for f in files:
         result.findings += check_hidden_text(f) + check_encoded(f)
     result.findings += check_endpoints(files, declared(root, domains))
@@ -516,11 +637,15 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     root = fetch(entry, Path(tmp) / "clone")
                 except (IndexError_, subprocess.TimeoutExpired) as e:
-                    results.append(Result(entry["name"], [Finding("fetch", entry["git"], shown(str(e)))]))
+                    results.append(Result(entry["name"], [Finding("fetch", shown(entry["git"]), shown(str(e)))]))
                     continue
                 result = scan_pack(root, entry["name"], brainrc)
-                if result.info.get("meta", {}).get("name") not in (None, entry["name"]):
+                meta = result.info.get("meta") or toml_meta(root)
+                if meta.get("name") not in (None, entry["name"]):
                     result.findings.append(Finding("validate", "pack.toml", "its `name` isn't the entry's `name`"))
+                if entry.get("id") and meta.get("id") != entry["id"]:  # an entry may leave `id` out
+                    result.findings.append(Finding("validate", "pack.toml", f"its `id` ({shown(meta.get('id', 'none'))}) "
+                                                   f"isn't the entry's `id` ({shown(entry['id'])})"))
                 result.info.update({k: entry[k] for k in ("id", "description", "tag", "tier") if k in entry})
                 result.info["commit"] = entry.get("_commit", "")
                 results.append(result)

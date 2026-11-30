@@ -3,6 +3,8 @@
 # each pack at its tag and fails on what `brainrc validate --pack` reports (the pack's own tests and
 # validator don't run), invisible Unicode, encoded commands, undeclared network endpoints and
 # oversized files. brainrc comes from the tag BRAINRC_REF pins: move it to check against a newer core.
+# On a pull request the scanner itself comes from the base branch, so a change that weakens
+# scripts/ can't pass its own entries; it takes effect for entries added after it merges.
 # Nothing here calls a model.
 name: scan
 on:
@@ -63,11 +65,18 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           args=(--brainrc .brainrc --report "$RUNNER_TEMP/report.json")
+          scanner=scripts/scan.py
           if [ "$EVENT" = pull_request ]; then
             # packs.json as the base branch has it; none yet means every entry is new
             git show "$BASE_SHA:packs.json" > "$RUNNER_TEMP/base.json" 2>/dev/null || rm -f "$RUNNER_TEMP/base.json"
             args+=(--base "$RUNNER_TEMP/base.json")
+            # the base branch's scanner; the pull request's own copy only while the base has none
+            if git cat-file -e "$BASE_SHA:scripts/scan.py" 2>/dev/null; then
+              mkdir "$RUNNER_TEMP/base-scripts"
+              git archive "$BASE_SHA" scripts | tar -x -C "$RUNNER_TEMP/base-scripts"
+              scanner="$RUNNER_TEMP/base-scripts/scripts/scan.py"
+            fi
           else
             args+=(--all)
           fi
-          python3 -I scripts/scan.py "${args[@]}"
+          python3 -I "$scanner" "${args[@]}"
