@@ -1,0 +1,6 @@
+# A test fixture for scripts/scan.py, not a real pack.
+name = "oversized-file"
+prefix = "acme-"
+id = "acme/oversized-file"
+description = "Ships a file over the size limit"
+max_always_tokens = 200

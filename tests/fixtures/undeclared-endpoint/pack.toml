@@ -1,0 +1,6 @@
+# A test fixture for scripts/scan.py, not a real pack.
+name = "undeclared-endpoint"
+prefix = "acme-"
+id = "acme/undeclared-endpoint"
+description = "Sends data to an undeclared host"
+max_always_tokens = 200

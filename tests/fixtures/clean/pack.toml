@@ -1,0 +1,9 @@
+# A test fixture for scripts/scan.py, not a real pack.
+name = "clean"
+prefix = "acme-"
+id = "acme/clean"
+description = "Passes every scanner check"
+max_always_tokens = 200
+
+[extensions.index]  # hosts the pack names without granting them, for the index's scanner
+endpoints = ["developer.hashicorp.com"]
