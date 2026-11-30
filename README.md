@@ -69,6 +69,24 @@ python3 scripts/scan.py --path ../my-pack --brainrc ../brainrc
 Tests: `python3 -m unittest discover -s tests` (they use `../brainrc` or `$BRAINRC` when there).
 Each check has a fixture in [tests/fixtures](tests/fixtures).
 
+## Pack pages and badges
+
+Each scan of `main` also builds a page per pack (`scripts/pages.py`, from the scanner's report), with
+three badges drawn from the pack at its tag:
+
+- **Eval delta:** "not measured" for now. Graded evals need a model, and nothing in this repo's CI
+  calls one.
+- **Permissions:** the hooks, MCP servers, tool grants and network domains installing the pack adds,
+  as `brainrc.lock` records them and `brainrc apply` asks about.
+- **Always-loaded tokens:** what the pack's rules and descriptions add to every session, as brainrc
+  counts them, against the `max_always_tokens` in its `pack.toml`.
+
+The page also lists the hosts the pack declares links to. A pack that fails the scan keeps its page,
+which says it failed and drops the install line. A pack's README can embed its badges from
+`badges/<name>/evals.svg`, `permissions.svg` and `tokens.svg` on the published site. CI publishes the
+site from `main` once GitHub Pages is set to deploy from GitHub Actions and the repository variable
+`PUBLISH_PAGES` is `true`.
+
 ## License
 
 [MIT](LICENSE)
