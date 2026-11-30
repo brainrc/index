@@ -1,0 +1,73 @@
+# The publish scanner (brainrc/brainrc#320). A pull request scans each packs.json entry it adds or
+# changes; a push to main, the weekly run and a run by hand scan every entry. scripts/scan.py fetches
+# each pack at its tag and fails on what `brainrc validate --pack` reports (the pack's own tests and
+# validator don't run), invisible Unicode, encoded commands, undeclared network endpoints and
+# oversized files. brainrc comes from the tag BRAINRC_REF pins: move it to check against a newer core.
+# Nothing here calls a model.
+name: scan
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: scan-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BRAINRC_REF: v0.8.42
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: brainrc/brainrc
+          ref: ${{ env.BRAINRC_REF }}
+          path: .brainrc
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+      - run: python3 -m unittest discover -s tests
+        env:
+          BRAINRC: .brainrc
+
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: brainrc/brainrc
+          ref: ${{ env.BRAINRC_REF }}
+          path: .brainrc
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+      - name: Scan packs.json
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          args=(--brainrc .brainrc --report "$RUNNER_TEMP/report.json")
+          if [ "$EVENT" = pull_request ]; then
+            # packs.json as the base branch has it; none yet means every entry is new
+            git show "$BASE_SHA:packs.json" > "$RUNNER_TEMP/base.json" 2>/dev/null || rm -f "$RUNNER_TEMP/base.json"
+            args+=(--base "$RUNNER_TEMP/base.json")
+          else
+            args+=(--all)
+          fi
+          python3 -I scripts/scan.py "${args[@]}"

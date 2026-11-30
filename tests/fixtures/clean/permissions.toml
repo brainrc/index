@@ -1,0 +1,4 @@
+hooks = []
+mcp = []
+tools = []
+domains = ["status.acme-tools.dev"]

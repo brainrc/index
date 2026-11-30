@@ -1,0 +1,6 @@
+# A test fixture for scripts/scan.py, not a real pack.
+name = "clean"
+prefix = "acme-"
+id = "acme/clean"
+description = "Passes every scanner check"
+max_always_tokens = 200
