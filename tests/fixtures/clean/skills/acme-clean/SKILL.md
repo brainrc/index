@@ -1,6 +1,7 @@
 ---
 name: acme-clean
 description: A scanner test fixture. Use it only in brainrc/index's tests.
+allowed-tools: WebFetch(domain:status.acme-tools.dev)
 ---
 # acme-clean
 

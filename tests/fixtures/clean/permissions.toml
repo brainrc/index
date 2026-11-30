@@ -1,4 +1,4 @@
 hooks = []
 mcp = []
-tools = []
+tools = ["skill acme-clean: WebFetch(domain:status.acme-tools.dev)"]
 domains = ["status.acme-tools.dev"]

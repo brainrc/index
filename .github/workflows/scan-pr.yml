@@ -1,0 +1,47 @@
+# Scans the packs.json entries a pull request adds or changes (brainrc/brainrc#320).
+#
+# It runs on pull_request_target, so the workflow, the scanner and the brainrc pin all come from the
+# base branch: a pull request can't weaken the scan it is judged by, and a change to scripts/ or
+# .github/ applies to entries added after it merges. The pull request's packs.json is read as data
+# (git show), and none of its files run. The packs it lists are fetched and read, never run: their
+# tests and validators stay off, as scripts/scan.py says. The token is read-only, and the job has no
+# secrets. Nothing here calls a model.
+name: scan-pr
+on:
+  pull_request_target:
+    paths: [packs.json]
+permissions:
+  contents: read
+concurrency:
+  group: scan-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  BRAINRC_REF: v0.8.42
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false  # the base branch, as pull_request_target checks it out
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: brainrc/brainrc
+          ref: ${{ env.BRAINRC_REF }}
+          path: .brainrc
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.11"
+      - name: Read the pull request's packs.json
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git fetch -q --no-tags --depth=1 origin "+refs/pull/$NUMBER/head:refs/remotes/pull/head"
+          [ "$(git rev-parse refs/remotes/pull/head)" = "$HEAD_SHA" ] || { echo "The pull request moved; rerun"; exit 1; }
+          git show "$HEAD_SHA:packs.json" > "$RUNNER_TEMP/packs.json"
+      - name: Scan the entries it adds or changes
+        run: |
+          python3 -I scripts/scan.py --index "$RUNNER_TEMP/packs.json" --base packs.json --brainrc .brainrc

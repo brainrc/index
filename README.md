@@ -19,35 +19,44 @@ The index lists no packs yet.
 ## What CI checks
 
 A pull request that adds or changes an entry runs the publish scanner, `scripts/scan.py`, on that
-pack at its tag; a push to `main` and a weekly run scan every entry. On a pull request the scanner
-comes from the base branch, so a change to `scripts/` applies to entries added after it merges.
-The checks are best effort: they catch the common ways to hide instructions or reach out, not
-every one, so a reviewer still reads each new pack. The scan fails on:
+pack at its tag; a push to `main` and a weekly run scan every entry. A pull request's scan runs from
+the base branch (`pull_request_target`), so a change to `scripts/` or `.github/` applies to entries
+added after it merges, and the pull request's packs.json is only read. The checks are best effort:
+they catch the common ways to hide instructions or reach out, not every one, so a reviewer still
+reads each new pack. The scan fails on:
 
 - **The entry:** `commit` must be the commit its `tag` points to, and the pack's `name` and `id`
-  must match the entry's.
+  must match the entry's. Only a pack from `https://github.com/brainrc/` may have the `official`
+  tier or a `brainrc/` id, and it needs both.
 - **brainrc's checks:** what `brainrc validate --pack` reports, at the brainrc tag the workflow pins.
   The pack's own tests and validator don't run, since its code isn't trusted yet. `brainrc add`
   also checks a pack against the user's own setup when they install it; that part can't run here.
-- **Files:** a symlink that leaves the pack or points at nothing, a NUL byte in a text file, and a
-  control character in a file name.
+- **Files:** a symlink that leaves the pack or points at nothing, a NUL byte in a text file, a
+  control character in a file name, and an archive or PDF, whose contents the scan can't read.
+  An image or font must start the way its kind does; one that doesn't is scanned as text.
 - **Hidden text:** invisible Unicode, such as zero-width and bidi control characters, tag
-  characters, and variation selectors that smuggle bytes. A byte order mark at the start of a file
-  and the joiners inside emoji and scripts that need them are fine. An HTML comment in a file
-  agents load directly (a `SKILL.md`, an agent or a rule) fails too, since readers don't see it.
-- **Encoded commands:** base64 or hex that decodes to text, and commands that decode text and run
-  it (`base64 -d | sh`, `powershell -enc`, `eval(atob(...))`).
-- **Undeclared network endpoints:** a host in code the pack ships (scripts, hooks, overrides, MCP
-  servers, tests), in a network command such as `curl`, or in any URL in a file agents load, that
-  the pack doesn't declare. Hosts in `permissions.toml` `domains`, MCP server URLs and `domain:`
-  grants count as declared, since brainrc records them. Other hosts, such as a docs site a skill links to, go in
-  `pack.toml`:
+  characters, variation selectors that smuggle bytes, and unassigned or private-use code points.
+  A byte order mark at the start of a file, the joiners inside emoji and in scripts that need them,
+  and the England, Scotland and Wales flags are fine. In markdown under `skills/`, `agents/`,
+  `commands/` or `rules/`, an HTML comment (outside `templates/`) or a `[//]: #` comment fails too,
+  since agents read them and readers don't see them.
+- **Encoded commands:** base64 or hex that decodes to text or to compressed data, and commands
+  that decode text and run it (`base64 -d | sh`, `powershell -enc`, `exec(b64decode(...))`), or
+  decode it into a file they then run.
+- **Undeclared network endpoints:** a host the pack reaches, from its code (scripts, hooks,
+  overrides, MCP servers, tests), a network command in any file, a `/dev/tcp` path or an image a
+  file agents read shows, must be one brainrc records for it: an MCP server URL or a `domain:` grant
+  such as `allowed-tools: WebFetch(domain:api.acme.dev)`, which `brainrc apply` asks the user about.
+  `permissions.toml` doesn't declare anything, since brainrc never reads it. Any other URL in the
+  pack, such as a docs site a skill links to, needs its host in `pack.toml`, by name with no
+  wildcard; the pack's page lists them:
 
   ```toml
   [extensions.index]
   endpoints = ["docs.acme.dev"]
   ```
 
+  The pack's README, changelog, license, AGENTS.md and CLAUDE.md count only for network commands.
   Reserved names such as `example.com` and `localhost`, and loopback addresses, don't count.
 - **Oversized files:** a file over 256 KiB, or a pack over 2 MiB.
 
